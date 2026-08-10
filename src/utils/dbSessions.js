@@ -1,5 +1,5 @@
 // MongoDB-backed session API — used when user is logged in
-// Falls back to localStorage (sessions.js) when logged out
+// Falls back to localStorage (sessions.js) when logged out or on auth failure
 
 const API_BASE = import.meta.env.VITE_API_URL || 'https://ai-sexdoc-backend.onrender.com';
 
@@ -14,8 +14,30 @@ function authHeaders() {
   return h;
 }
 
+// When the backend rejects our token (401), the stored login is invalid or
+// expired. Clear it and let the app fall back to localStorage instead of
+// retrying forever and flooding the console with errors.
+function handleUnauthorized() {
+  localStorage.removeItem('sera.jwt');
+  localStorage.removeItem('sera.user');
+  localStorage.removeItem('sera.refresh');
+  // Let AuthContext update its React state (see AuthProvider).
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('sera:auth-expired'));
+  }
+}
+
+async function authFetch(url, opts = {}) {
+  const res = await fetch(url, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+  if (res.status === 401) {
+    handleUnauthorized();
+    throw new Error('Unauthorized');
+  }
+  return res;
+}
+
 export async function dbGetSessions() {
-  const res = await fetch(`${API_BASE}/sessions`, { headers: authHeaders() });
+  const res = await authFetch(`${API_BASE}/sessions`);
   if (!res.ok) throw new Error('Failed to fetch sessions');
   const sessions = await res.json();
   // Normalize to same shape as localStorage sessions
@@ -29,9 +51,8 @@ export async function dbGetSessions() {
 }
 
 export async function dbCreateSession(title) {
-  const res = await fetch(`${API_BASE}/sessions`, {
+  const res = await authFetch(`${API_BASE}/sessions`, {
     method: 'POST',
-    headers: authHeaders(),
     body: JSON.stringify({ title: title || 'New chat' }),
   });
   if (!res.ok) throw new Error('Failed to create session');
@@ -40,7 +61,7 @@ export async function dbCreateSession(title) {
 }
 
 export async function dbGetSession(id) {
-  const res = await fetch(`${API_BASE}/sessions/${id}`, { headers: authHeaders() });
+  const res = await authFetch(`${API_BASE}/sessions/${id}`);
   if (!res.ok) throw new Error('Failed to fetch session');
   const s = await res.json();
   return {
@@ -53,24 +74,21 @@ export async function dbGetSession(id) {
 }
 
 export async function dbRenameSession(id, title) {
-  await fetch(`${API_BASE}/sessions/${id}`, {
+  await authFetch(`${API_BASE}/sessions/${id}`, {
     method: 'PATCH',
-    headers: authHeaders(),
     body: JSON.stringify({ title }),
   });
 }
 
 export async function dbDeleteSession(id) {
-  await fetch(`${API_BASE}/sessions/${id}`, {
+  await authFetch(`${API_BASE}/sessions/${id}`, {
     method: 'DELETE',
-    headers: authHeaders(),
   });
 }
 
 export async function dbSaveMessages(id, messages) {
-  await fetch(`${API_BASE}/sessions/${id}/messages/bulk`, {
+  await authFetch(`${API_BASE}/sessions/${id}/messages/bulk`, {
     method: 'POST',
-    headers: authHeaders(),
     body: JSON.stringify({ messages }),
   });
 }

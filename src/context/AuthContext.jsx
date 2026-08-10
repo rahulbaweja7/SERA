@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useMemo, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
 
 const API_BASE = (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'))
   ? '/api'
@@ -26,6 +26,17 @@ export function AuthProvider({ children }) {
     localStorage.removeItem('sera.user');
     localStorage.removeItem('sera.refresh');
   }
+
+  // dbSessions fires this when the backend rejects our token (401). Drop the
+  // stale login from React state so the app quietly falls back to local history.
+  useEffect(() => {
+    function onExpired() {
+      setToken('');
+      setUser(null);
+    }
+    window.addEventListener('sera:auth-expired', onExpired);
+    return () => window.removeEventListener('sera:auth-expired', onExpired);
+  }, []);
 
   async function fetchWithAuth(input, init = {}) {
     const headers = new Headers(init.headers || {});
