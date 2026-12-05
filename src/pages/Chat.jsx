@@ -2,12 +2,21 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, useLocation, useNavigate, Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { useAuth } from '../context/AuthContext.jsx';
-import { createSession, getSession, addMessageToSession, getAllSessions, renameSession, deleteSession } from '../utils/sessions.js';
+import { createSession, getSession, saveSessionMessages, getAllSessions, renameSession, deleteSession } from '../utils/sessions.js';
 import { dbGetSessions, dbCreateSession, dbGetSession, dbRenameSession, dbDeleteSession, dbSaveMessages } from '../utils/dbSessions.js';
 
 const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 const isDevProxy = typeof window !== 'undefined' && (window.location.port === '5500' || window.location.port === '5173');
 const API_BASE = isLocal && isDevProxy ? '/api' : (isLocal ? 'http://localhost:3001' : 'https://ai-sexdoc-backend.onrender.com');
+
+function initialMessages() {
+  const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();
+  const name = profile.name ? ` ${profile.name}` : '';
+  const topicLine = profile.topic && profile.topic !== 'something else'
+    ? ` I know you're here for support with ${profile.topic} — that's exactly what I'm here for.`
+    : ' Ask me anything about sexual health, relationships, or your body.';
+  return [{ sender: 'SERA', content: `Hey${name}! I'm SERA.${topicLine} No judgment, ever.` }];
+}
 
 /* ── Icons ── */
 function Icon({ d, className, fill }) {
@@ -80,9 +89,13 @@ export default function Chat() {
   const abortControllerRef = useRef(null);
   const isComposingRef = useRef(false);
   const containerRef = useRef(null);
-  const greetedRef = useRef(false);
   const forceScrollRef = useRef(false);
-  const skipNextSessionLoadRef = useRef(false);
+  const createdSessionRef = useRef('');
+  const pendingSavesRef = useRef(new Map());
+  const [sessionLoading, setSessionLoading] = useState(true);
+  const [sessionError, setSessionError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   const [ratings, setRatings] = useState({});
   const [sidebarSearch, setSidebarSearch] = useState('');
@@ -123,7 +136,6 @@ export default function Chat() {
   }, [messages]);
 
   const onboardingDone = typeof window !== 'undefined' && localStorage.getItem('sera.onboardingComplete') === '1';
-  if (!onboardingDone) return <Navigate to="/onboarding" replace />;
 
   const recognition = useMemo(() => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -142,50 +154,72 @@ export default function Chat() {
   }, [recognition]);
 
   useEffect(() => {
-    if (!sessionId) return;
-    if (skipNextSessionLoadRef.current) { skipNextSessionLoadRef.current = false; return; }
-    const s = getSession(sessionId);
-    if (s?.messages.length) { setMessages(s.messages); greetedRef.current = true; }
-  }, [sessionId]);
-  useEffect(() => {
-    refreshSessions();
-    // If no session in URL and user is logged in, create a DB session immediately
-    if (!initialSessionId && token) {
-      dbCreateSession('New chat').then(s => {
-        setSessionId(s.id);
-        navigate(`/chat?session=${encodeURIComponent(s.id)}`, { replace: true });
-      }).catch(() => {
-        const s = createSession('New chat');
-        setSessionId(s.id);
-        navigate(`/chat?session=${encodeURIComponent(s.id)}`, { replace: true });
-      });
-    } else if (!initialSessionId) {
-      const s = createSession('New chat');
-      setSessionId(s.id);
+    if (!onboardingDone) return;
+    if (initialSessionId && createdSessionRef.current === initialSessionId) {
+      createdSessionRef.current = '';
+      return;
     }
-  }, []);
+    let cancelled = false;
+    stopAll();
+    setSessionId(initialSessionId);
+    setMessages([]);
+    setRatings({});
+    setSessionError('');
+    setSaveError('');
+    setSessionLoading(true);
+    async function loadSession() {
+      try {
+        const pending = pendingSavesRef.current.get(initialSessionId);
+        const local = getSession(initialSessionId);
+        const session = !initialSessionId ? null : pending ? { messages: pending.messages }
+          : local || (token ? await dbGetSession(initialSessionId) : null);
+        if (cancelled) return;
+        if (initialSessionId && !session) throw new Error('Chat not found. Sign in to open a saved cloud chat.');
+        setMessages(session?.messages?.length ? session.messages : initialMessages());
+        if (pending) setSaveError('This chat has unsaved messages. Retry saving before continuing.');
+      } catch (error) {
+        if (!cancelled) setSessionError(`Unable to load this chat: ${error.message}`);
+      } finally {
+        if (!cancelled) setSessionLoading(false);
+      }
+    }
+    loadSession();
+    return () => { cancelled = true; };
+  }, [initialSessionId, token, loadAttempt, onboardingDone]);
+  useEffect(() => { refreshSessions(); }, [token]);
   useEffect(() => {
     const close = () => setMenuSessionId('');
     window.addEventListener('click', close);
     return () => window.removeEventListener('click', close);
   }, []);
-  useEffect(() => {
-    if (greetedRef.current) return;
-    greetedRef.current = true;
-    const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();
-    const name = profile.name ? ` ${profile.name}` : '';
-    const topicLine = profile.topic && profile.topic !== 'something else'
-      ? ` I know you're here for support with ${profile.topic} — that's exactly what I'm here for.`
-      : " Ask me anything about sexual health, relationships, or your body.";
-    const greeting = `Hey${name}! I'm SERA.${topicLine} No judgment, ever.`;
-    setMessages(prev => prev.length === 0 ? [{ sender: 'SERA', content: greeting }] : prev);
-  }, []);
+
+  const sessionReady = !sessionLoading && !sessionError && !saveError && sessionId === initialSessionId;
+
+  async function persistMessages(id, transcript, isLocalSession) {
+    pendingSavesRef.current.set(id, { messages: transcript, isLocalSession });
+    try {
+      if (isLocalSession) saveSessionMessages(id, transcript);
+      else await dbSaveMessages(id, transcript);
+      pendingSavesRef.current.delete(id);
+      if (new URLSearchParams(window.location.search).get('session') === id) setSaveError('');
+      refreshSessions();
+    } catch {
+      if (new URLSearchParams(window.location.search).get('session') === id) {
+        setSaveError('Messages are not saved. Keep this page open and retry saving before continuing.');
+      }
+    }
+  }
+
+  async function retrySave() {
+    const pending = pendingSavesRef.current.get(sessionId);
+    if (pending) await persistMessages(sessionId, pending.messages, pending.isLocalSession);
+  }
 
   async function refreshSessions() {
     if (token) {
       try {
         const dbList = await dbGetSessions();
-        setSessionList(dbList);
+        setSessionList([...dbList, ...getAllSessions()]);
         return;
       } catch {}
     }
@@ -232,6 +266,7 @@ export default function Chat() {
   function clearTypingInterval() { if (typingIntervalRef.current) { clearInterval(typingIntervalRef.current); typingIntervalRef.current = null; } }
 
   async function sendToBot(content) {
+    if (!sessionReady || isProcessing) return;
     setListeningStatus('');
     forceScrollRef.current = true; // force scroll to bottom when user sends
     appendMessage('You', content);
@@ -242,14 +277,19 @@ export default function Chat() {
     const startedAt = Date.now();
     let currentSessionId = sessionId;
     if (!currentSessionId) {
-      const s = createSession(content.slice(0, 50) || 'New chat');
+      let session;
+      if (token) {
+        try { session = await dbCreateSession(content.slice(0, 50)); }
+        catch { setListeningStatus('Cloud unavailable. This new chat will be saved on this device.'); }
+      }
+      const s = session || createSession(content.slice(0, 50) || 'New chat');
       currentSessionId = s.id;
-      skipNextSessionLoadRef.current = true;
+      createdSessionRef.current = s.id;
       setSessionId(s.id);
       navigate(`/chat?session=${encodeURIComponent(s.id)}`);
       refreshSessions();
     }
-    addMessageToSession(currentSessionId, { sender: 'You', content, timestamp: startedAt });
+    const isLocalSession = Boolean(getSession(currentSessionId));
 
     // Add empty SERA message — we'll stream tokens into it
     setMessages(prev => [...prev, { sender: 'SERA', content: '', typing: true }]);
@@ -340,23 +380,11 @@ export default function Chat() {
       if (fullText) {
         const entry = { timestamp: startedAt, userMessage: content, reply: fullText };
         persistHistory(entry);
-        // Save to MongoDB if logged in, otherwise localStorage
-        if (token) {
-          try {
-            await dbSaveMessages(currentSessionId, [
-              ...messages.filter(m => m.content && !m.typing),
-              { sender: 'You', content },
-              { sender: 'SERA', content: fullText },
-            ]);
-          } catch {
-            addMessageToSession(currentSessionId, { sender: 'You', content, timestamp: startedAt });
-            addMessageToSession(currentSessionId, { sender: 'SERA', content: fullText, timestamp: Date.now() });
-          }
-        } else {
-          addMessageToSession(currentSessionId, { sender: 'You', content, timestamp: startedAt });
-          addMessageToSession(currentSessionId, { sender: 'SERA', content: fullText, timestamp: Date.now() });
-        }
-        refreshSessions();
+        await persistMessages(currentSessionId, [
+          ...messages.filter(message => message.content && !message.typing),
+          { sender: 'You', content },
+          { sender: 'SERA', content: fullText },
+        ], isLocalSession);
       }
     } catch (err) {
       if (controller.signal.aborted) {
@@ -523,39 +551,17 @@ export default function Chat() {
     stopAll();
     setText('');
     setListeningStatus('');
-    let sessionId;
-    if (token) {
-      try {
-        const s = await dbCreateSession('New chat');
-        sessionId = s.id;
-      } catch {}
-    }
-    if (!sessionId) {
-      const s = createSession('New chat');
-      sessionId = s.id;
-    }
-    setSessionId(sessionId);
-    navigate(`/chat?session=${encodeURIComponent(sessionId)}`);
-    greetedRef.current = true;
-    const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();
-    const name = profile.name ? `, ${profile.name}` : '';
-    setMessages([{ sender: 'SERA', content: `New chat — what's on your mind${name}?` }]);
-    refreshSessions();
+    setSessionId('');
+    setSessionError('');
+    setSaveError('');
+    setMessages(initialMessages());
+    navigate('/chat');
   }
 
   async function openSession(id) {
-    setSessionId(id);
+    stopAll();
     navigate(`/chat?session=${encodeURIComponent(id)}`);
     setSidebarOpen(false);
-    if (token) {
-      try {
-        const s = await dbGetSession(id);
-        setMessages(s.messages || []);
-        return;
-      } catch {}
-    }
-    const s = getSession(id);
-    setMessages(s?.messages || []);
   }
 
   function handleKeyDown(e) {
@@ -608,14 +614,36 @@ export default function Chat() {
           </button>
           {menuSessionId === s.id && (
             <div onClick={e => e.stopPropagation()} className="absolute z-50 right-2 top-full mt-1 w-36 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-xl py-1 text-[13px]">
-              <button onClick={async () => { const n = prompt('Rename', s.title || ''); if (n !== null) { const t = n.trim() || 'Untitled'; if (token) { try { await dbRenameSession(s.id, t); } catch { renameSession(s.id, t); } } else { renameSession(s.id, t); } refreshSessions(); setMenuSessionId(''); } }} className="w-full text-left px-3 py-2 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800">Rename</button>
-              <button onClick={async () => { if (confirm('Delete this chat?')) { if (token) { try { await dbDeleteSession(s.id); } catch { deleteSession(s.id); } } else { deleteSession(s.id); } refreshSessions(); setMenuSessionId(''); if (sessionId === s.id) { setSessionId(''); setMessages([]); } } }} className="w-full text-left px-3 py-2 text-red-500 hover:bg-zinc-50 dark:hover:bg-zinc-800">Delete</button>
+              <button onClick={async () => {
+                const title = prompt('Rename', s.title || '');
+                if (title === null) return;
+                try {
+                  if (getSession(s.id)) renameSession(s.id, title.trim() || 'Untitled');
+                  else await dbRenameSession(s.id, title.trim() || 'Untitled');
+                  refreshSessions();
+                  setMenuSessionId('');
+                } catch { alert('Unable to rename this chat. Please retry.'); }
+              }} className="w-full text-left px-3 py-2 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800">Rename</button>
+              <button onClick={async () => {
+                if (!confirm('Delete this chat?')) return;
+                try {
+                  if (sessionId === s.id) stopAll();
+                  if (getSession(s.id)) deleteSession(s.id);
+                  else await dbDeleteSession(s.id);
+                  pendingSavesRef.current.delete(s.id);
+                  refreshSessions();
+                  setMenuSessionId('');
+                  if (sessionId === s.id) newChat();
+                } catch { alert('Unable to delete this chat. Please retry.'); }
+              }} className="w-full text-left px-3 py-2 text-red-500 hover:bg-zinc-50 dark:hover:bg-zinc-800">Delete</button>
             </div>
           )}
         </div>
       ))}
     </div>
   );
+
+  if (!onboardingDone) return <Navigate to="/onboarding" replace />;
 
   return (
     <>
@@ -856,6 +884,13 @@ export default function Chat() {
 
         {/* Input */}
         <div className="flex-shrink-0 px-4 pb-5 pt-3">
+          {sessionLoading && <p role="status" className="text-sm text-center mb-2">Loading chat…</p>}
+          {sessionError && <p role="alert" className="text-sm text-center mb-2">
+            {sessionError} <button onClick={() => setLoadAttempt(attempt => attempt + 1)} className="underline">Retry loading</button>
+          </p>}
+          {saveError && <p role="alert" className="text-sm text-center mb-2">
+            {saveError} <button onClick={retrySave} className="underline">Retry saving</button>
+          </p>}
           {listeningStatus && (
             <p className="text-[12px] text-zinc-400 text-center mb-2 animate-pulse">{listeningStatus}</p>
           )}
@@ -864,6 +899,7 @@ export default function Chat() {
               <textarea
                 ref={inputRef}
                 value={text}
+                disabled={!sessionReady}
                 onChange={e => setText(e.target.value)}
                 onKeyDown={handleKeyDown}
                 onCompositionStart={() => { isComposingRef.current = true; }}
@@ -877,7 +913,8 @@ export default function Chat() {
               <div className="flex items-center gap-1 pb-0.5 flex-shrink-0">
                 <button
                   ref={startBtnRef}
-                  onClick={() => { if (!recognition || isProcessing) return; recognition.start(); setListeningStatus('Listening…'); if (startBtnRef.current) startBtnRef.current.disabled = true; }}
+                  disabled={!sessionReady || isProcessing}
+                  onClick={() => { if (!recognition || isProcessing || !sessionReady) return; recognition.start(); setListeningStatus('Listening…'); if (startBtnRef.current) startBtnRef.current.disabled = true; }}
                   title="Voice input"
                   className={`w-8 h-8 flex items-center justify-center rounded-xl transition-colors ${listeningStatus === 'Listening…' ? 'text-[#ff6b6b] bg-[#ff6b6b]/10' : 'text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-700'}`}
                 >
@@ -890,7 +927,7 @@ export default function Chat() {
                 ) : (
                   <button
                     onClick={() => { const val = text.trim(); if (val) { sendToBot(val); setText(''); if (inputRef.current) inputRef.current.style.height = 'auto'; } }}
-                    disabled={!text.trim()}
+                    disabled={!text.trim() || !sessionReady}
                     title="Send"
                     className="w-8 h-8 flex items-center justify-center rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:bg-zinc-700 dark:hover:bg-white disabled:opacity-25 disabled:cursor-not-allowed transition-all"
                   >
@@ -905,6 +942,7 @@ export default function Chat() {
               </p>
               <button
                 onClick={enterTalkMode}
+                disabled={!sessionReady || isProcessing}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#ff6b6b]/10 border border-[#ff6b6b]/25 text-[#ff6b6b] text-[12px] font-medium hover:bg-[#ff6b6b]/20 transition-colors flex-shrink-0 ml-3"
               >
                 <svg viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5">
