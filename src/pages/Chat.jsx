@@ -112,6 +112,10 @@ export default function Chat() {
   const [talkTranscript, setTalkTranscript] = useState('');
   const talkActiveRef = useRef(false);
   const talkAudioRef = useRef(null);
+  const talkRunRef = useRef(0);
+  const talkListenCancelRef = useRef(null);
+  const talkSpeechAbortRef = useRef(null);
+  const talkPlaybackDoneRef = useRef(null);
   const messagesRef = useRef([]);
 
   const [messages, setMessages] = useState([]);
@@ -304,14 +308,14 @@ export default function Chat() {
 
   function clearTypingInterval() { if (typingIntervalRef.current) { clearInterval(typingIntervalRef.current); typingIntervalRef.current = null; } }
 
-  async function sendToBot(content) {
-    if (!sessionReady || pendingSavesRef.current.has(sessionId) || activeRequestRef.current || talkActiveRef.current
+  async function sendToBot(content, fromTalk = false) {
+    if (!sessionReady || pendingSavesRef.current.has(sessionId) || activeRequestRef.current || (talkActiveRef.current && !fromTalk)
       || activeViewRef.current.id !== initialSessionId || activeViewRef.current.token !== token) return;
     const controller = new AbortController();
     const responseId = `response-${Date.now()}-${++requestIdRef.current}`;
     const historySnapshot = messagesRef.current.filter(message => message.content && !message.typing);
     const userMessage = { sender: 'You', content };
-    const request = { controller, sessionId, originId: initialSessionId };
+    const request = { controller, sessionId, originId: initialSessionId, fromTalk };
     activeRequestRef.current = request;
     const isCurrent = () => mountedRef.current && activeRequestRef.current === request
       && activeViewRef.current.token === token
@@ -393,16 +397,23 @@ export default function Chat() {
 
       await readChatStream(res, {
         signal: controller.signal,
-        onToken: value => { if (isCurrent() && !controller.signal.aborted) fullText += value; },
+        onToken: value => {
+          if (isCurrent() && !controller.signal.aborted) {
+            fullText += value;
+            if (fromTalk) displayedLen = fullText.length;
+          }
+        },
       });
       streamComplete = true;
       if (!fullText && !controller.signal.aborted) throw new Error('The server returned an empty response. Please retry.');
       if (displayedLen >= fullText.length) finishDrip();
       await dripDone;
+      return controller.signal.aborted ? '' : fullText;
     } catch (err) {
       if (!controller.signal.aborted && isCurrent()) {
         setListeningStatus(`Something went wrong: ${err.message}`);
       }
+      return '';
     } finally {
       clearInterval(interval);
       if (typingIntervalRef.current === interval) typingIntervalRef.current = null;
@@ -416,7 +427,7 @@ export default function Chat() {
   sendToBotRef.current = sendToBot;
 
   /* ── Talk mode ── */
-  function listenOnce() {
+  function listenOnce(runId) {
     return new Promise((resolve, reject) => {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) { reject(new Error('Speech recognition not supported')); return; }
@@ -424,124 +435,143 @@ export default function Chat() {
       r.lang = 'en-US';
       r.interimResults = true;
       let interim = '';
+      const finish = error => {
+        r.onresult = null;
+        r.onerror = null;
+        r.onend = null;
+        if (talkListenCancelRef.current === cancel) talkListenCancelRef.current = null;
+        if (error) reject(error);
+        else resolve(interim.trim());
+      };
+      const cancel = () => { interim = ''; finish(); r.abort(); };
+      talkListenCancelRef.current = cancel;
       r.onresult = e => {
+        if (!talkActiveRef.current || talkRunRef.current !== runId) return;
         interim = Array.from(e.results).map(res => res[0].transcript).join('');
         setTalkTranscript(interim);
       };
-      r.onerror = e => { if (e.error === 'no-speech') resolve(''); else reject(e.error); };
-      r.onend = () => resolve(interim.trim());
-      r.start();
+      r.onerror = e => finish(e.error === 'no-speech' ? null : new Error(e.error));
+      r.onend = () => finish();
+      try { r.start(); } catch (error) { finish(error); }
     });
   }
 
-  async function speakTalk(text) {
-    return new Promise(async (resolve) => {
-      const ELEVEN_KEY = import.meta.env.VITE_ELEVENLABS_API_KEY;
-      const VOICES = {
-        female: 'EXAVITQu4vr4xnSDxMaL', // Bella
-        male:   'pNInz6obpgDQGcFmaJgB',  // Adam
-      };
-      const voiceGender = localStorage.getItem('sera.voiceGender') || 'female';
-      const voiceId = VOICES[voiceGender] || VOICES.female;
+  async function speakTalk(text, runId) {
+    if ((localStorage.getItem('sera.voiceEnabled') ?? '1') !== '1') return;
+    const isActive = () => mountedRef.current && talkActiveRef.current && talkRunRef.current === runId;
+    const controller = new AbortController();
+    talkSpeechAbortRef.current = controller;
+    const ELEVEN_KEY = import.meta.env.VITE_ELEVENLABS_API_KEY;
+    const VOICES = {
+      female: 'EXAVITQu4vr4xnSDxMaL', // Bella
+      male:   'pNInz6obpgDQGcFmaJgB',  // Adam
+    };
+    const voiceGender = localStorage.getItem('sera.voiceGender') || 'female';
+    const voiceId = VOICES[voiceGender] || VOICES.female;
 
-      try {
-        if (!ELEVEN_KEY) throw new Error('No ElevenLabs key');
-        const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-          method: 'POST',
-          headers: { 'xi-api-key': ELEVEN_KEY, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
-          body: JSON.stringify({
-            text: text.slice(0, 800),
-            model_id: 'eleven_multilingual_v2',
-            voice_settings: { stability: 0.40, similarity_boost: 0.80, style: 0.45, use_speaker_boost: true },
-          }),
-        });
-        if (!res.ok) {
-          const errBody = await res.text();
-          throw new Error(`ElevenLabs ${res.status}: ${errBody}`);
-        }
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const audio = new Audio(url);
-        talkAudioRef.current = audio;
-        audio.onended = () => { URL.revokeObjectURL(url); talkAudioRef.current = null; resolve(); };
-        audio.onerror = () => resolve();
-        audio.play();
-      } catch (err) {
-        console.error('[TTS] ElevenLabs failed:', err.message);
-        const utter = new SpeechSynthesisUtterance(text);
-        if (preferredVoice) utter.voice = preferredVoice;
-        utter.rate = 0.95;
-        utter.onend = resolve;
-        speechSynthesis.speak(utter);
+    try {
+      if (!ELEVEN_KEY) throw new Error('No ElevenLabs key');
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'xi-api-key': ELEVEN_KEY, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+        body: JSON.stringify({
+          text: text.slice(0, 800),
+          model_id: 'eleven_multilingual_v2',
+          voice_settings: { stability: 0.40, similarity_boost: 0.80, style: 0.45, use_speaker_boost: true },
+        }),
+      });
+      if (!res.ok) {
+        const errBody = await res.text();
+        throw new Error(`ElevenLabs ${res.status}: ${errBody}`);
       }
-    });
+      const blob = await res.blob();
+      if (!isActive()) return;
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      talkAudioRef.current = audio;
+      await new Promise(resolve => {
+        const finish = () => {
+          URL.revokeObjectURL(url);
+          audio.onended = null;
+          audio.onerror = null;
+          if (talkAudioRef.current === audio) talkAudioRef.current = null;
+          if (talkPlaybackDoneRef.current === finish) talkPlaybackDoneRef.current = null;
+          resolve();
+        };
+        talkPlaybackDoneRef.current = finish;
+        audio.onended = finish;
+        audio.onerror = finish;
+        audio.play().catch(finish);
+      });
+    } catch (err) {
+      if (!isActive() || controller.signal.aborted) return;
+      console.error('[TTS] ElevenLabs failed:', err.message);
+      const utter = new SpeechSynthesisUtterance(text);
+      if (preferredVoice) utter.voice = preferredVoice;
+      utter.rate = 0.95;
+      await new Promise(resolve => {
+        const finish = () => {
+          utter.onend = null;
+          utter.onerror = null;
+          if (talkPlaybackDoneRef.current === finish) talkPlaybackDoneRef.current = null;
+          resolve();
+        };
+        talkPlaybackDoneRef.current = finish;
+        utter.onend = finish;
+        utter.onerror = finish;
+        speechSynthesis.speak(utter);
+      });
+    } finally {
+      if (talkSpeechAbortRef.current === controller) talkSpeechAbortRef.current = null;
+    }
   }
 
-  async function runTalkLoop() {
-    while (talkActiveRef.current) {
+  async function runTalkLoop(runId) {
+    const isActive = () => talkActiveRef.current && talkRunRef.current === runId;
+    while (isActive()) {
       setTalkStatus('listening');
       setTalkTranscript('');
       let transcript = '';
-      try { transcript = await listenOnce(); } catch { break; }
-      if (!talkActiveRef.current || !transcript) continue;
+      try { transcript = await listenOnce(runId); } catch { break; }
+      if (!isActive()) break;
+      if (!transcript) continue;
 
       setTalkStatus('thinking');
       setTalkTranscript('');
-      let responseText = '';
-      try {
-        const headers = { 'Content-Type': 'application/json' };
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-        const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();
-        const historySnapshot = messagesRef.current.filter(m => m.content && !m.typing);
-        const res = await fetch(`${API_BASE}/ask`, {
-          method: 'POST', headers,
-          body: JSON.stringify({ userMessage: transcript, history: historySnapshot, profile }),
-        });
-        if (!res.ok) throw new Error('Server error');
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const data = line.slice(6).trim();
-            if (data === '[DONE]') break;
-            try { const p = JSON.parse(data); if (p.token) responseText += p.token; } catch {}
-          }
-        }
-      } catch { break; }
-      if (!talkActiveRef.current || !responseText) continue;
-
-      // Save to chat history
-      setMessages(prev => [...prev, { sender: 'You', content: transcript }, { sender: 'SERA', content: responseText }]);
+      const responseText = await sendToBotRef.current(transcript, true);
+      if (!isActive() || !responseText) break;
 
       setTalkStatus('speaking');
-      await speakTalk(responseText);
+      try { await speakTalk(responseText, runId); } catch { break; }
     }
-    exitTalkMode();
+    if (isActive()) exitTalkMode();
   }
 
   function enterTalkMode() {
+    if (!sessionReady || activeRequestRef.current || talkActiveRef.current) return;
     stopAll();
     talkActiveRef.current = true;
     setTalkMode(true);
     setTalkStatus('listening');
     setTalkTranscript('');
-    runTalkLoop();
+    runTalkLoop(++talkRunRef.current);
   }
 
   function exitTalkMode() {
     talkActiveRef.current = false;
-    setTalkMode(false);
-    setTalkStatus('idle');
-    setTalkTranscript('');
+    talkRunRef.current++;
+    talkListenCancelRef.current?.();
+    talkSpeechAbortRef.current?.abort();
+    if (mountedRef.current) {
+      setTalkMode(false);
+      setTalkStatus('idle');
+      setTalkTranscript('');
+    }
     speechSynthesis.cancel();
     if (talkAudioRef.current) { talkAudioRef.current.pause(); talkAudioRef.current = null; }
+    talkPlaybackDoneRef.current?.();
+    if (activeRequestRef.current?.fromTalk) stopAll();
   }
 
   function stopAll() {
