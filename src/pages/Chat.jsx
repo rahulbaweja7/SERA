@@ -461,30 +461,18 @@ export default function Chat() {
     const isActive = () => mountedRef.current && talkActiveRef.current && talkRunRef.current === runId;
     const controller = new AbortController();
     talkSpeechAbortRef.current = controller;
-    const ELEVEN_KEY = import.meta.env.VITE_ELEVENLABS_API_KEY;
-    const VOICES = {
-      female: 'EXAVITQu4vr4xnSDxMaL', // Bella
-      male:   'pNInz6obpgDQGcFmaJgB',  // Adam
-    };
-    const voiceGender = localStorage.getItem('sera.voiceGender') || 'female';
-    const voiceId = VOICES[voiceGender] || VOICES.female;
+    const voice = localStorage.getItem('sera.voiceGender') || 'female';
 
     try {
-      if (!ELEVEN_KEY) throw new Error('No ElevenLabs key');
-      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+      const headers = { 'Content-Type': 'application/json', Accept: 'audio/mpeg' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${API_BASE}/tts`, {
         method: 'POST',
         signal: controller.signal,
-        headers: { 'xi-api-key': ELEVEN_KEY, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
-        body: JSON.stringify({
-          text: text.slice(0, 800),
-          model_id: 'eleven_multilingual_v2',
-          voice_settings: { stability: 0.40, similarity_boost: 0.80, style: 0.45, use_speaker_boost: true },
-        }),
+        headers,
+        body: JSON.stringify({ text: text.slice(0, 800), voice }),
       });
-      if (!res.ok) {
-        const errBody = await res.text();
-        throw new Error(`ElevenLabs ${res.status}: ${errBody}`);
-      }
+      if (!res.ok) throw new Error(`TTS unavailable (${res.status})`);
       const blob = await res.blob();
       if (!isActive()) return;
       const url = URL.createObjectURL(blob);
@@ -506,7 +494,7 @@ export default function Chat() {
       });
     } catch (err) {
       if (!isActive() || controller.signal.aborted) return;
-      console.error('[TTS] ElevenLabs failed:', err.message);
+      console.error('[TTS] Backend speech failed:', err.message);
       const utter = new SpeechSynthesisUtterance(text);
       if (preferredVoice) utter.voice = preferredVoice;
       utter.rate = 0.95;

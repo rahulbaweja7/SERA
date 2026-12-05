@@ -45,6 +45,19 @@ In local dev, API calls are proxied to `http://localhost:3001` (the backend's
 default port). Outside `localhost`, the app talks directly to the deployed
 backend at `https://ai-sexdoc-backend.onrender.com`.
 
+### Voice configuration
+
+Talk-mode audio is requested from the backend's `/tts` endpoint, with browser
+speech synthesis as a fallback if that request fails. The backend selects the
+voice and calls ElevenLabs using its server-only `ELEVENLABS_API_KEY` environment
+variable. No ElevenLabs API key is needed in the frontend.
+
+Do not set `VITE_ELEVENLABS_API_KEY`: frontend `VITE_*` variables are public build
+inputs. If a real key was previously used there, remove that variable from the
+frontend deployment settings, rotate the exposed key in ElevenLabs, update the
+backend secret, and redeploy both services. Removing it from new builds does not
+invalidate copies in previously downloaded JavaScript.
+
 ## Production
 
 ```bash
