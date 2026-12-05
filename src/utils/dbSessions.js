@@ -33,6 +33,7 @@ async function authFetch(url, opts = {}) {
     handleUnauthorized();
     throw new Error('Unauthorized');
   }
+  if (!res.ok) throw new Error(`Session request failed (${res.status})`);
   return res;
 }
 
