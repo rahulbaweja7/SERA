@@ -4,6 +4,7 @@ import ReactMarkdown from 'react-markdown';
 import { useAuth } from '../context/AuthContext.jsx';
 import { createSession, getSession, saveSessionMessages, getAllSessions, renameSession, deleteSession } from '../utils/sessions.js';
 import { dbGetSessions, dbCreateSession, dbGetSession, dbRenameSession, dbDeleteSession, dbSaveMessages } from '../utils/dbSessions.js';
+import { readChatStream } from '../utils/chatStream.js';
 
 const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 const isDevProxy = typeof window !== 'undefined' && (window.location.port === '5500' || window.location.port === '5173');
@@ -80,18 +81,23 @@ export default function Chat() {
   const initialSessionId = params.get('session') || '';
   const [sessionId, setSessionId] = useState(initialSessionId);
 
-  const startBtnRef = useRef(null);
   const inputRef = useRef(null);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isTypingStopped, setIsTypingStopped] = useState(false);
-  const isTypingStoppedRef = useRef(false);
   const typingIntervalRef = useRef(null);
-  const abortControllerRef = useRef(null);
+  const activeRequestRef = useRef(null);
+  const requestIdRef = useRef(0);
+  const sendToBotRef = useRef(null);
+  const dictationCancelledRef = useRef(false);
+  const activeViewRef = useRef(null);
+  const mountedRef = useRef(true);
+  activeViewRef.current = { id: initialSessionId, token };
   const isComposingRef = useRef(false);
   const containerRef = useRef(null);
   const forceScrollRef = useRef(false);
-  const createdSessionRef = useRef('');
+  const createdSessionRef = useRef(null);
   const pendingSavesRef = useRef(new Map());
+  const savingRef = useRef(new Map());
+  const [, setSaveRevision] = useState(0);
   const [sessionLoading, setSessionLoading] = useState(true);
   const [sessionError, setSessionError] = useState('');
   const [saveError, setSaveError] = useState('');
@@ -117,7 +123,6 @@ export default function Chat() {
   const preferredVoice = usePreferredVoice();
   const [menuSessionId, setMenuSessionId] = useState('');
 
-  useEffect(() => { isTypingStoppedRef.current = isTypingStopped; }, [isTypingStopped]);
   useEffect(() => { messagesRef.current = messages; }, [messages]);
 
   // Auto-scroll: if force-scrolling (after send), always scroll. Otherwise only scroll if already near bottom.
@@ -146,17 +151,40 @@ export default function Chat() {
   useEffect(() => {
     if (!recognition) return;
     let userSpeech = '';
+    recognition.onstart = () => { userSpeech = ''; };
     recognition.onresult = e => { userSpeech = Array.from(e.results).map(r => r[0].transcript).join('').trim(); };
-    recognition.onend = () => {
-      if (userSpeech) { sendToBot(userSpeech); }
-      else { setListeningStatus('No speech detected.'); if (startBtnRef.current) startBtnRef.current.disabled = false; }
+    recognition.onerror = event => {
+      dictationCancelledRef.current = true;
+      setListeningStatus(`Voice input stopped: ${event.error}`);
     };
+    recognition.onend = () => {
+      if (dictationCancelledRef.current) return;
+      if (userSpeech) { sendToBotRef.current(userSpeech); userSpeech = ''; }
+      else { setListeningStatus('No speech detected.'); }
+    };
+    return () => { recognition.onstart = null; recognition.onresult = null; recognition.onerror = null; recognition.onend = null; recognition.abort(); };
   }, [recognition]);
 
   useEffect(() => {
+    mountedRef.current = true;
+    const warnBeforeUnload = event => {
+      if (activeRequestRef.current || pendingSavesRef.current.size) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', warnBeforeUnload);
+    return () => {
+      mountedRef.current = false;
+      stopAll();
+      window.removeEventListener('beforeunload', warnBeforeUnload);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!onboardingDone) return;
-    if (initialSessionId && createdSessionRef.current === initialSessionId) {
-      createdSessionRef.current = '';
+    if (initialSessionId && createdSessionRef.current?.id === initialSessionId && createdSessionRef.current.token === token) {
+      createdSessionRef.current = null;
       return;
     }
     let cancelled = false;
@@ -169,7 +197,8 @@ export default function Chat() {
     setSessionLoading(true);
     async function loadSession() {
       try {
-        const pending = pendingSavesRef.current.get(initialSessionId);
+        const candidate = pendingSavesRef.current.get(initialSessionId);
+        const pending = candidate && (candidate.isLocalSession || candidate.token === token) ? candidate : null;
         const local = getSession(initialSessionId);
         const session = !initialSessionId ? null : pending ? { messages: pending.messages }
           : local || (token ? await dbGetSession(initialSessionId) : null);
@@ -193,39 +222,49 @@ export default function Chat() {
     return () => window.removeEventListener('click', close);
   }, []);
 
-  const sessionReady = !sessionLoading && !sessionError && !saveError && sessionId === initialSessionId;
+  const sessionReady = !sessionLoading && !sessionError && !saveError && !pendingSavesRef.current.has(sessionId) && sessionId === initialSessionId;
 
-  async function persistMessages(id, transcript, isLocalSession) {
-    pendingSavesRef.current.set(id, { messages: transcript, isLocalSession });
-    try {
-      if (isLocalSession) saveSessionMessages(id, transcript);
-      else await dbSaveMessages(id, transcript);
-      pendingSavesRef.current.delete(id);
-      if (new URLSearchParams(window.location.search).get('session') === id) setSaveError('');
-      refreshSessions();
-    } catch {
-      if (new URLSearchParams(window.location.search).get('session') === id) {
-        setSaveError('Messages are not saved. Keep this page open and retry saving before continuing.');
+  function persistMessages(id, transcript, isLocalSession, accessToken = token) {
+    if (savingRef.current.has(id)) return savingRef.current.get(id);
+    pendingSavesRef.current.set(id, { messages: transcript, isLocalSession, token: accessToken });
+    if (mountedRef.current) setSaveRevision(revision => revision + 1);
+    const saving = Promise.resolve().then(async () => {
+      const isVisible = () => mountedRef.current && activeViewRef.current.id === id && activeViewRef.current.token === accessToken;
+      try {
+        if (isLocalSession) saveSessionMessages(id, transcript);
+        else {
+          if (localStorage.getItem('sera.jwt') !== accessToken) throw new Error('Sign in again to save this chat');
+          await dbSaveMessages(id, transcript);
+        }
+        pendingSavesRef.current.delete(id);
+        if (isVisible()) setSaveError('');
+        if (mountedRef.current && activeViewRef.current.token === accessToken) refreshSessions();
+      } catch {
+        if (isVisible()) setSaveError('Messages are not saved. Keep this page open and retry saving before continuing.');
+      } finally {
+        savingRef.current.delete(id);
+        if (mountedRef.current) setSaveRevision(revision => revision + 1);
       }
-    }
+    });
+    savingRef.current.set(id, saving);
+    return saving;
   }
 
   async function retrySave() {
     const pending = pendingSavesRef.current.get(sessionId);
-    if (pending) await persistMessages(sessionId, pending.messages, pending.isLocalSession);
+    if (pending) await persistMessages(sessionId, pending.messages, pending.isLocalSession, pending.token);
   }
 
   async function refreshSessions() {
     if (token) {
       try {
         const dbList = await dbGetSessions();
-        setSessionList([...dbList, ...getAllSessions()]);
+        if (mountedRef.current && activeViewRef.current.token === token) setSessionList([...dbList, ...getAllSessions()]);
         return;
       } catch {}
     }
-    setSessionList(getAllSessions());
+    if (mountedRef.current && activeViewRef.current.token === token) setSessionList(getAllSessions());
   }
-  function appendMessage(sender, content) { setMessages(prev => [...prev, { sender, content }]); }
   const audioRef = useRef(null);
 
   function stopVoice() {
@@ -266,63 +305,81 @@ export default function Chat() {
   function clearTypingInterval() { if (typingIntervalRef.current) { clearInterval(typingIntervalRef.current); typingIntervalRef.current = null; } }
 
   async function sendToBot(content) {
-    if (!sessionReady || isProcessing) return;
+    if (!sessionReady || pendingSavesRef.current.has(sessionId) || activeRequestRef.current || talkActiveRef.current
+      || activeViewRef.current.id !== initialSessionId || activeViewRef.current.token !== token) return;
+    const controller = new AbortController();
+    const responseId = `response-${Date.now()}-${++requestIdRef.current}`;
+    const historySnapshot = messagesRef.current.filter(message => message.content && !message.typing);
+    const userMessage = { sender: 'You', content };
+    const request = { controller, sessionId, originId: initialSessionId };
+    activeRequestRef.current = request;
+    const isCurrent = () => mountedRef.current && activeRequestRef.current === request
+      && activeViewRef.current.token === token
+      && (activeViewRef.current.id === request.sessionId || activeViewRef.current.id === request.originId);
+    const updateResponse = changes => {
+      if (isCurrent()) setMessages(previous => previous.map(message => message.id === responseId ? { ...message, ...changes } : message));
+    };
     setListeningStatus('');
     forceScrollRef.current = true; // force scroll to bottom when user sends
-    appendMessage('You', content);
-    setIsTypingStopped(false);
+    setMessages([...historySnapshot, userMessage, { id: responseId, sender: 'SERA', content: '', typing: true }]);
     clearTypingInterval();
     setIsProcessing(true);
 
     const startedAt = Date.now();
-    let currentSessionId = sessionId;
-    if (!currentSessionId) {
-      let session;
-      if (token) {
-        try { session = await dbCreateSession(content.slice(0, 50)); }
-        catch { setListeningStatus('Cloud unavailable. This new chat will be saved on this device.'); }
-      }
-      const s = session || createSession(content.slice(0, 50) || 'New chat');
-      currentSessionId = s.id;
-      createdSessionRef.current = s.id;
-      setSessionId(s.id);
-      navigate(`/chat?session=${encodeURIComponent(s.id)}`);
-      refreshSessions();
-    }
-    const isLocalSession = Boolean(getSession(currentSessionId));
-
-    // Add empty SERA message — we'll stream tokens into it
-    setMessages(prev => [...prev, { sender: 'SERA', content: '', typing: true }]);
-
-    if (abortControllerRef.current) abortControllerRef.current.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
     const headers = { 'Content-Type': 'application/json' };
     if (token) headers['Authorization'] = `Bearer ${token}`;
-
     let fullText = '';
     let displayedLen = 0;
+    let streamComplete = false;
+    let savePromise;
+    let finished = false;
+    let finishDrip;
+    const dripDone = new Promise(resolve => { finishDrip = resolve; });
+    request.cancelDrip = finishDrip;
+    request.finish = () => {
+      if (finished) return savePromise;
+      finished = true;
+      const reply = controller.signal.aborted ? fullText.slice(0, displayedLen) : fullText;
+      if (reply) updateResponse({ content: reply, typing: false });
+      else if (isCurrent()) setMessages(previous => previous.filter(message => message.id !== responseId));
+      if (request.sessionId) {
+        const transcript = [...historySnapshot, userMessage];
+        if (reply) transcript.push({ sender: 'SERA', content: reply });
+        savePromise = persistMessages(request.sessionId, transcript, Boolean(getSession(request.sessionId)), token);
+        if (reply) persistHistory({ timestamp: startedAt, userMessage: content, reply });
+      }
+      return savePromise;
+    };
 
     // Drip interval — renders 2 chars every 20ms (~100 chars/sec) regardless of network speed
-    clearTypingInterval();
-    typingIntervalRef.current = setInterval(() => {
+    const interval = setInterval(() => {
+      if (!isCurrent() || controller.signal.aborted) return;
       if (displayedLen < fullText.length) {
         displayedLen = Math.min(displayedLen + 2, fullText.length);
-        const slice = fullText.slice(0, displayedLen);
-        setMessages(prev => {
-          const updated = [...prev];
-          if (updated.length && updated[updated.length - 1].sender === 'SERA') {
-            updated[updated.length - 1] = { sender: 'SERA', content: slice, typing: true };
-          }
-          return updated;
-        });
+        updateResponse({ content: fullText.slice(0, displayedLen), typing: true });
       }
+      if (streamComplete && displayedLen >= fullText.length) finishDrip();
     }, 20);
+    typingIntervalRef.current = interval;
 
     try {
-      // Capture history before the user message we just appended
-      const historySnapshot = messages.filter(m => m.content && !m.typing);
+      if (!request.sessionId) {
+        let session;
+        if (token) {
+          try { session = await dbCreateSession(content.slice(0, 50)); }
+          catch {
+            if (!isCurrent() || controller.signal.aborted) return;
+            setListeningStatus('Cloud unavailable. This new chat will be saved on this device.');
+          }
+        }
+        if (!isCurrent() || controller.signal.aborted) return;
+        session ||= createSession(content.slice(0, 50) || 'New chat');
+        request.sessionId = session.id;
+        createdSessionRef.current = { id: session.id, token };
+        setSessionId(session.id);
+        navigate(`/chat?session=${encodeURIComponent(session.id)}`, { replace: true });
+        refreshSessions();
+      }
 
       // Read onboarding profile
       const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();
@@ -334,80 +391,29 @@ export default function Chat() {
         signal: controller.signal,
       });
 
-      if (!res.ok) throw new Error(`Server error (${res.status})`);
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() ?? '';
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-          const data = line.slice(6).trim();
-          if (data === '[DONE]') break;
-          try {
-            const parsed = JSON.parse(data);
-            if (parsed.error) throw new Error(parsed.error);
-            if (parsed.token) {
-              fullText += parsed.token;
-            }
-          } catch (parseErr) {
-            if (parseErr.message && !parseErr.message.includes('JSON')) throw parseErr;
-          }
-        }
-      }
-
-      // Wait for drip interval to finish displaying all text, then mark done
-      await new Promise(resolve => {
-        const check = setInterval(() => {
-          if (displayedLen >= fullText.length) { clearInterval(check); resolve(); }
-        }, 30);
+      await readChatStream(res, {
+        signal: controller.signal,
+        onToken: value => { if (isCurrent() && !controller.signal.aborted) fullText += value; },
       });
-      clearTypingInterval();
-      setMessages(prev => {
-        const updated = [...prev];
-        updated[updated.length - 1] = { sender: 'SERA', content: fullText, typing: false };
-        return updated;
-      });
-
-      if (fullText) {
-        const entry = { timestamp: startedAt, userMessage: content, reply: fullText };
-        persistHistory(entry);
-        await persistMessages(currentSessionId, [
-          ...messages.filter(message => message.content && !message.typing),
-          { sender: 'You', content },
-          { sender: 'SERA', content: fullText },
-        ], isLocalSession);
-      }
+      streamComplete = true;
+      if (!fullText && !controller.signal.aborted) throw new Error('The server returned an empty response. Please retry.');
+      if (displayedLen >= fullText.length) finishDrip();
+      await dripDone;
     } catch (err) {
-      if (controller.signal.aborted) {
-        // User stopped — keep whatever streamed, just mark not typing
-        setMessages(prev => {
-          if (!prev.length || prev[prev.length - 1].sender !== 'SERA') return prev;
-          const updated = [...prev];
-          updated[updated.length - 1] = { ...updated[updated.length - 1], typing: false };
-          return updated;
-        });
-      } else {
-        setMessages(prev => {
-          const trimmed = prev.length && prev[prev.length - 1].sender === 'SERA' && !prev[prev.length - 1].content
-            ? prev.slice(0, -1)
-            : prev;
-          return [...trimmed, { sender: 'SERA', content: `Something went wrong: ${err.message}` }];
-        });
+      if (!controller.signal.aborted && isCurrent()) {
+        setListeningStatus(`Something went wrong: ${err.message}`);
       }
     } finally {
-      setIsProcessing(false);
-      if (startBtnRef.current) startBtnRef.current.disabled = false;
+      clearInterval(interval);
+      if (typingIntervalRef.current === interval) typingIntervalRef.current = null;
+      await request.finish();
+      if (isCurrent()) {
+        setIsProcessing(false);
+        activeRequestRef.current = null;
+      }
     }
   }
+  sendToBotRef.current = sendToBot;
 
   /* ── Talk mode ── */
   function listenOnce() {
@@ -539,12 +545,22 @@ export default function Chat() {
   }
 
   function stopAll() {
-    setIsTypingStopped(true);
+    const request = activeRequestRef.current;
+    if (request) {
+      request.controller.abort();
+      request.cancelDrip?.();
+      request.finish?.();
+      activeRequestRef.current = null;
+    }
+    if (mountedRef.current) {
+      setIsProcessing(false);
+      setListeningStatus('');
+    }
     stopVoice();
     clearTypingInterval();
-    if (abortControllerRef.current) abortControllerRef.current.abort();
-    if (recognition) recognition.stop();
-    setListeningStatus('');
+    dictationCancelledRef.current = true;
+    if (recognition) recognition.abort();
+    if (talkActiveRef.current) exitTalkMode();
   }
 
   async function newChat() {
@@ -912,9 +928,8 @@ export default function Chat() {
               />
               <div className="flex items-center gap-1 pb-0.5 flex-shrink-0">
                 <button
-                  ref={startBtnRef}
-                  disabled={!sessionReady || isProcessing}
-                  onClick={() => { if (!recognition || isProcessing || !sessionReady) return; recognition.start(); setListeningStatus('Listening…'); if (startBtnRef.current) startBtnRef.current.disabled = true; }}
+                  disabled={!recognition || !sessionReady || isProcessing || listeningStatus === 'Listening…'}
+                  onClick={() => { if (!recognition || isProcessing || !sessionReady) return; dictationCancelledRef.current = false; recognition.start(); setListeningStatus('Listening…'); }}
                   title="Voice input"
                   className={`w-8 h-8 flex items-center justify-center rounded-xl transition-colors ${listeningStatus === 'Listening…' ? 'text-[#ff6b6b] bg-[#ff6b6b]/10' : 'text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-700'}`}
                 >
