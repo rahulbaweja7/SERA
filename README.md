@@ -43,7 +43,9 @@ npm run dev
 
 In local dev, API calls are proxied to `http://localhost:3001` (the backend's
 default port). Outside `localhost`, the app talks directly to the deployed
-backend at `https://ai-sexdoc-backend.onrender.com`.
+backend at `https://ai-sexdoc-backend.onrender.com`. Set `VITE_API_URL` at build
+time to point every request at a different backend (for example, in Vercel's
+Preview environment). The rule lives in `src/utils/apiBase.js`.
 
 ### Voice configuration
 

@@ -1,8 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-
-const API_BASE = (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1'))
-  ? '/api'
-  : 'https://ai-sexdoc-backend.onrender.com';
+import { API_BASE } from '../utils/apiBase.js';
 
 const AuthContext = createContext(null);
 
