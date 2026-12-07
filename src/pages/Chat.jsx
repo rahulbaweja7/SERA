@@ -5,10 +5,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { createSession, getSession, saveSessionMessages, getAllSessions, renameSession, deleteSession } from '../utils/sessions.js';
 import { dbGetSessions, dbCreateSession, dbGetSession, dbRenameSession, dbDeleteSession, dbSaveMessages } from '../utils/dbSessions.js';
 import { readChatStream } from '../utils/chatStream.js';
-
-const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
-const isDevProxy = typeof window !== 'undefined' && (window.location.port === '5500' || window.location.port === '5173');
-const API_BASE = isLocal && isDevProxy ? '/api' : (isLocal ? 'http://localhost:3001' : 'https://ai-sexdoc-backend.onrender.com');
+import { API_BASE } from '../utils/apiBase.js';
 
 function initialMessages() {
   const profile = (() => { try { return JSON.parse(localStorage.getItem('sera.onboarding') || '{}'); } catch { return {}; } })();

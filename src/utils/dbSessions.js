@@ -1,7 +1,7 @@
 // MongoDB-backed session API — used when user is logged in
 // Falls back to localStorage (sessions.js) when logged out or on auth failure
 
-const API_BASE = import.meta.env.VITE_API_URL || 'https://ai-sexdoc-backend.onrender.com';
+import { API_BASE } from './apiBase.js';
 
 function getToken() {
   return localStorage.getItem('sera.jwt');

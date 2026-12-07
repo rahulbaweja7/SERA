@@ -2,8 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext.jsx';
 import { getAllSessions } from '../utils/sessions.js';
-
-const API_BASE = (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) ? '/api' : 'https://ai-sexdoc-backend.onrender.com';
+import { API_BASE } from '../utils/apiBase.js';
 
 export default function History() {
   const { fetchWithAuth, isAuthenticated } = useAuth();
@@ -56,5 +55,4 @@ export default function History() {
     </div>
   );
 }
-
 
