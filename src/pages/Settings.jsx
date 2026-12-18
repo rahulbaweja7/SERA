@@ -83,16 +83,23 @@ export default function Settings() {
   useEffect(() => { localStorage.setItem('sera.typingSpeedMs', String(typingSpeed)); }, [typingSpeed]);
   useEffect(() => { localStorage.setItem('sera.sidebarCollapsedDefault', sidebarCollapsed ? '1' : '0'); }, [sidebarCollapsed]);
 
-  function clearSessions() {
-    if (!confirm('Clear all chat sessions?')) return;
+  function removeLocalChats() {
     localStorage.removeItem('sera.sessions');
-    showToast('Sessions cleared');
+    localStorage.removeItem('sera.localHistory');
   }
 
-  function clearAllData() {
-    if (!confirm('This will clear all sessions, history, and onboarding. Continue?')) return;
-    ['sera.sessions', 'sera.localHistory', 'sera.onboardingComplete'].forEach(k => localStorage.removeItem(k));
-    showToast('All data cleared');
+  function clearLocalChats() {
+    if (!confirm('Delete chat sessions and history stored in this browser? Cloud chats will not be deleted.')) return;
+    removeLocalChats();
+    showToast('Local chats cleared');
+  }
+
+  function clearLocalChatsAndOnboarding() {
+    if (!confirm('Delete chat history and your onboarding profile from this browser? You’ll need to complete onboarding again. Cloud chats, preferences, and sign-in will not be changed.')) return;
+    removeLocalChats();
+    localStorage.removeItem('sera.onboarding');
+    localStorage.removeItem('sera.onboardingComplete');
+    showToast('Local chats and onboarding cleared');
   }
 
   function exportData() {
@@ -214,10 +221,10 @@ export default function Settings() {
                   Import data
                   <input type="file" accept="application/json" className="hidden" onChange={importData} />
                 </GhostBtn>
-                <GhostBtn onClick={clearSessions}>Clear sessions</GhostBtn>
+                <GhostBtn onClick={clearLocalChats}>Clear local chats</GhostBtn>
               </div>
               <div className="pt-1">
-                <DangerBtn onClick={clearAllData}>Clear all local data</DangerBtn>
+                <DangerBtn onClick={clearLocalChatsAndOnboarding}>Clear local chats and onboarding</DangerBtn>
               </div>
             </div>
           </Section>
